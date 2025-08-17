@@ -62,14 +62,26 @@ function wantsExportToSheets(text) {
 /* === Helper Timezone (JAM REALTIME SESUAI JARINGAN) ===
    Ambil zona waktu dari env jika tersedia; default Asia/Jakarta */
 const TZ = process.env.USER_TZ || process.env.TZ || 'Asia/Jakarta';
+// Paksa Node berjalan dengan timezone ini, agar konsisten di server/cloud
+if (process.env.TZ !== TZ) process.env.TZ = TZ;
+
+// Konversi "identity": jangan geser waktu lagi (hindari double-conversion +7h)
 function toTZ(d) {
-  return new Date(new Date(d).toLocaleString('en-US', { timeZone: TZ }));
+  return new Date(d);
 }
 function dateFromMessageOrNow(message) {
   if (message && typeof message.timestamp === 'number') {
-    return toTZ(new Date(message.timestamp * 1000));
+    return new Date(message.timestamp * 1000);
   }
-  return toTZ(new Date());
+  return new Date();
+}
+
+// Helper: year-month di TZ untuk pembanding "bulan berjalan"
+function _ymInTZ(d){
+  const parts = new Intl.DateTimeFormat('en-GB',{ timeZone: TZ, year:'numeric', month:'2-digit'}).formatToParts(d);
+  let y=null,m=null;
+  for (const p of parts){ if(p.type==='year') y = parseInt(p.value,10); if(p.type==='month') m = parseInt(p.value,10)-1; }
+  return {y,m};
 }
 
 /* === NEW: Deteksi frasa "hari ini / tadi / barusan / sekarang" === */
@@ -96,27 +108,29 @@ function _combineDateWithMessageTime(dateOnly, message) {
 function parseExplicitTimeFromText(text) {
   if (!text) return null;
   const t = text.toLowerCase();
-  const reWord  = /(jam|pukul|pkl)\s*(\d{1,2})(?:[:.\s](\d{1,2}))?\s*(pagi|siang|sore|malam)?/i;
-  const rePlain = /\b(\d{1,2})[:.](\d{2})\s*(wib|wita|wit)?\b/i;
+  const reWord  = /(jam|pukul|pkl)\s*(\d{1,2})(?:[:.\s](\d{1,2}))?\s*(pagi|siang|sore|malam|am|pm)?/i;
+  const rePlain = /\b(\d{1,2})[:.](\d{2})\s*(wib|wita|wit|am|pm)?\b/i;
   const m1 = t.match(reWord);
   const m2 = t.match(rePlain);
-  let hour, minute;
+  let hour, minute, mer;
   if (m1) {
     hour = parseInt(m1[2], 10);
     minute = m1[3] ? parseInt(m1[3], 10) : 0;
-    const mer = m1[4];
-    if (mer) {
-      if (mer === 'pagi') {
-        if (hour === 12) hour = 0;
-      } else if (mer === 'siang' || mer === 'sore' || mer === 'malam') {
-        if (hour < 12) hour += 12;
-      }
-    }
+    mer = m1[4];
   } else if (m2) {
     hour = parseInt(m2[1], 10);
     minute = parseInt(m2[2], 10);
+    mer = m2[3];
   } else {
     return null;
+  }
+  if (mer) {
+    const mm = mer.toLowerCase();
+    if (mm === 'pagi' || mm === 'am') {
+      if (hour === 12) hour = 0;
+    } else if (mm === 'siang' || mm === 'sore' || mm === 'malam' || mm === 'pm') {
+      if (hour < 12) hour += 12;
+    }
   }
   if (hour > 23 || minute > 59) return null;
   return { hour, minute };
@@ -392,7 +406,22 @@ function extractAllAmounts(text) {
   return res;
 }
 
-/* === NEW: parser batch edit "edit no 2 dan 3, masing ... 20rb dan 40rb" === */
+/* === NEW: ekstrak semua jam dari kalimat (01:30am, 09:20, 21.15, dst.) === */
+function extractAllTimes(text){
+  const res = [];
+  const rx = /(?:(?:jam|pukul|pkl)\s*)?(\d{1,2})[:.](\d{2})\s*(am|pm|a\.m\.|p\.m\.|pagi|siang|sore|malam|wib|wita|wit)?/gi;
+  for (const m of text.matchAll(rx)){
+    let h = parseInt(m[1],10);
+    let min = parseInt(m[2],10);
+    const merRaw = (m[3]||'').toLowerCase();
+    if (['am','a.m.','pagi'].includes(merRaw)) { if (h===12) h=0; }
+    if (['pm','p.m.','siang','sore','malam'].includes(merRaw)) { if (h<12) h+=12; }
+    if (h>=0 && h<=23 && min>=0 && min<=59) res.push({hour:h,minute:min});
+  }
+  return res;
+}
+
+/* === NEW: parser batch edit "edit no 2 dan 3, masing ... 20rb dan 40rb" + jam === */
 function parseBatchEditCommand(text) {
   if (!text) return null;
   const lower = text.toLowerCase();
@@ -410,14 +439,16 @@ function parseBatchEditCommand(text) {
       return {
         indices: pairs.map(p => parseInt(p[1],10)),
         amounts: pairs.map(p => parseAmountFromTextID(p[2])),
+        times: extractAllTimes(lower)
       };
     }
   }
   if (!indices.length) return null;
 
-  // ambil semua nominal di kalimat
+  // ambil semua nominal & jam di kalimat
   const amounts = extractAllAmounts(lower);
-  return { indices, amounts };
+  const times = extractAllTimes(lower);
+  return { indices, amounts, times };
 }
 
 class FinanceBot {
@@ -605,7 +636,7 @@ class FinanceBot {
           }
 
           if (Object.keys(update).length === 0) {
-            await message.reply('ℹ️ Tulis yang ingin diubah. Contoh: "edit jadi 200rb", atau "edit kategori Minuman", atau "keterangan: ...".');
+            await message.reply('ℹ️ Tulis yang ingin diubah. Contoh: "edit jadi 200rb", "edit kategori Minuman", atau "edit jam 09:20".');
             return;
           }
 
@@ -618,7 +649,9 @@ class FinanceBot {
           const formattedDate = toTZ(tx.createdAt).toLocaleDateString('id-ID', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: TZ });
           const formattedTime = toTZ(tx.createdAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: TZ });
           const now = dateFromMessageOrNow(message);
-          const isCurrentMonth = tx.createdAt.getMonth() === now.getMonth() && tx.createdAt.getFullYear() === now.getFullYear();
+          const {y:cy,m:cm} = _ymInTZ(tx.createdAt);
+          const {y:ny,m:nm} = _ymInTZ(now);
+          const isCurrentMonth = (cy===ny && cm===nm);
           const ts = isCurrentMonth ? `${formattedDate} (${formattedTime})` : `${formattedDate}`;
 
           const reply = await message.reply(`*(${monthYearHeader})*\n✅ *${typeText} berhasil diupdate!*\n🗓️ *Tanggal:* ${ts}\n💰 *Jumlah:* ${formattedAmount}\n📂 *Kategori:* ${tx.category}\n📝 *Keterangan:* ${tx.description || '-'}`);
@@ -634,7 +667,7 @@ class FinanceBot {
           await Transaction.findByIdAndUpdate(transaction._id, { description: updateIntent.description });
           await message.reply(`✅ Berhasil! Keterangan telah diupdate menjadi: "${updateIntent.description}"`);
         } else {
-          await message.reply('🤔 Maaf, saya tidak mengerti instruksi updatenya. Coba balas dengan format "keterangan: [isi keterangan baru]" atau "edit jadi 200rb".');
+          await message.reply('🤔 Maaf, saya tidak mengerti instruksi updatenya. Coba balas dengan "keterangan: [isi]" atau "edit jam 09:20".');
         }
         return;
       }
@@ -702,9 +735,9 @@ class FinanceBot {
           : dateFromMessageOrNow(message);
 
       const nowForExport = dateFromMessageOrNow(message);
-      const isCurrentMonthExport =
-        targetDate.getMonth() === nowForExport.getMonth() &&
-        targetDate.getFullYear() === nowForExport.getFullYear();
+      const {y:ty,m:tm} = _ymInTZ(targetDate);
+      const {y:ny,m:nm} = _ymInTZ(nowForExport);
+      const isCurrentMonthExport = (ty===ny && tm===nm);
 
       const startDate = new Date(targetDate.getFullYear(), targetDate.getMonth(), 1);
       const endDate   = new Date(targetDate.getFullYear(), targetDate.getMonth() + 1, 0);
@@ -957,6 +990,11 @@ class FinanceBot {
       const formattedTime = transactionDate.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: TZ });
       const timestamp = `${formattedDate} (${formattedTime})`;
 
+      const now = dateFromMessageOrNow(message);
+      const {y:ty,m:tm} = _ymInTZ(transactionDate);
+      const {y:ny,m:nm} = _ymInTZ(now);
+      const isCurrentMonth = (ty===ny && tm===nm);
+
       let responseText = `*(${monthYearHeader})*
 ✅ *${typeText} berhasil dicatat!*
 🗓️ *Tanggal:* ${timestamp}
@@ -964,10 +1002,6 @@ class FinanceBot {
 📂 *Kategori:* ${data.category}
 📝 *Keterangan:* ${data.description || '-'}`;
 
-      const now = dateFromMessageOrNow(message);
-      const isCurrentMonth =
-        transactionDate.getMonth() === now.getMonth() &&
-        transactionDate.getFullYear() === now.getFullYear();
       if (!isCurrentMonth) {
         responseText = responseText.replace(` (${formattedTime})`, '');
       }
@@ -1026,7 +1060,9 @@ ${balance < 0 ? '⚠️ *Awas! Saldo minus.*' : '✅ *Keuangan Anda sehat.*'}`;
       }).sort({ createdAt: -1 });
 
       const now = dateFromMessageOrNow(message);
-      const isCurrentMonth = targetDate.getMonth() === now.getMonth() && targetDate.getFullYear() === now.getFullYear();
+      const {y:ty,m:tm} = _ymInTZ(targetDate);
+      const {y:ny,m:nm} = _ymInTZ(now);
+      const isCurrentMonth = (ty===ny && tm===nm);
       const isFullReportRequest = aiData.action === 'get_full_report';
       const isFullReport = isFullReportRequest || !isCurrentMonth;
 
@@ -1112,11 +1148,11 @@ ${balance < 0 ? '⚠️ *Awas! Saldo minus.*' : '✅ *Keuangan Anda sehat.*'}`;
     });
   }
 
-  // NEW: batch edit berdasarkan nomor di laporan terakhir
+  // NEW: batch edit berdasarkan nomor di laporan terakhir (nominal & jam)
   async _handleBatchEditFromReport(userId, message, be) {
     const ctx = this._lastReportMap.get(message.from);
     if (!ctx || !ctx.ids || !ctx.ids.length) {
-      await message.reply('ℹ️ Tidak ada konteks laporan terakhir. Minta laporan dulu, lalu ketik: "edit no 2 jadi 200rb" atau "edit no 2 dan 3, masing 20rb dan 40rb".');
+      await message.reply('ℹ️ Tidak ada konteks laporan terakhir. Minta laporan dulu, lalu ketik: "edit no 2 jadi 200rb" atau "edit no 2 dan 3, masing 01:30 dan 09:20".');
       return;
     }
     const indices = be.indices || [];
@@ -1125,28 +1161,43 @@ ${balance < 0 ? '⚠️ *Awas! Saldo minus.*' : '✅ *Keuangan Anda sehat.*'}`;
       return;
     }
 
-    // Jika jumlah nominal < jumlah indeks → pakai nominal pertama untuk semua.
-    const amounts = (be.amounts || []).filter(Boolean);
+    const amounts = (be.amounts || []).filter(a => typeof a === 'number' && !Number.isNaN(a));
+    const times   = (be.times   || []).filter(t => t && typeof t.hour==='number' && typeof t.minute==='number');
+
     const updates = [];
 
     for (let i = 0; i < indices.length; i++) {
       const idx = indices[i] - 1;
       if (idx < 0 || idx >= ctx.ids.length) continue;
       const txId = ctx.ids[idx];
+
+      const update = {};
       const amt = amounts[i] ?? amounts[0] ?? null;
-      if (!amt) continue;
+      if (amt) update.amount = amt;
 
-      await Transaction.findByIdAndUpdate(txId, { amount: amt });
+      const tim = times[i] ?? times[0] ?? null;
+      if (tim) {
+        const txNow = await Transaction.findById(txId);
+        const base = new Date(txNow.createdAt);
+        base.setHours(tim.hour, tim.minute, 0, 0);
+        update.createdAt = base;
+        update.date = base;
+      }
 
+      if (Object.keys(update).length === 0) continue;
+
+      await Transaction.findByIdAndUpdate(txId, update);
       const tx = await Transaction.findById(txId);
-      // kirim kartu terbaru per transaksi yang diubah
+
       const typeText = tx.type === 'income' ? 'Pemasukan' : 'Pengeluaran';
       const formattedAmount = `Rp${tx.amount.toLocaleString('id-ID').replace(/Rp\s/g, '')}`;
       const monthYearHeader = toTZ(tx.createdAt).toLocaleDateString('id-ID', { month: 'long', year: 'numeric', timeZone: TZ }).toUpperCase();
       const formattedDate = toTZ(tx.createdAt).toLocaleDateString('id-ID', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: TZ });
       const formattedTime = toTZ(tx.createdAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: TZ });
       const now = dateFromMessageOrNow(message);
-      const isCurrentMonth = tx.createdAt.getMonth() === now.getMonth() && tx.createdAt.getFullYear() === now.getFullYear();
+      const {y:cy,m:cm} = _ymInTZ(tx.createdAt);
+      const {y:ny,m:nm} = _ymInTZ(now);
+      const isCurrentMonth = (cy===ny && cm===nm);
       const ts = isCurrentMonth ? `${formattedDate} (${formattedTime})` : `${formattedDate}`;
 
       const reply = await message.reply(`*(${monthYearHeader})*\n✅ *${typeText} berhasil diupdate!*\n🗓️ *Tanggal:* ${ts}\n💰 *Jumlah:* ${formattedAmount}\n📂 *Kategori:* ${tx.category}\n📝 *Keterangan:* ${tx.description || '-'}`);
@@ -1156,7 +1207,7 @@ ${balance < 0 ? '⚠️ *Awas! Saldo minus.*' : '✅ *Keuangan Anda sehat.*'}`;
     }
 
     if (!updates.length) {
-      await message.reply('ℹ️ Tidak ada perubahan yang dilakukan. Pastikan nominalnya benar, contoh: 20rb / 200.000 / Rp200.000.');
+      await message.reply('ℹ️ Tidak ada perubahan yang dilakukan. Sertakan nominal (mis. 20rb) atau jam (mis. 01:30am).');
       return;
     }
 
@@ -1180,21 +1231,22 @@ ${balance < 0 ? '⚠️ *Awas! Saldo minus.*' : '✅ *Keuangan Anda sehat.*'}`;
 - "Ekspor ke sheets"
 
 *Bisa juga kalimat natural:*
-- "mei tgl 24 aku dapat pemasukan dari lembur" → bot akan minta nominalnya.
+- "Mei tgl 24 aku dapat pemasukan dari lembur" → bot akan minta nominalnya.
 
 *✏️ Edit/Hapus cepat (reply/tag pesan transaksi):*
-- "edit jadi 200rb"
-- "edit kategori Minuman"
-- "keterangan: beli kopi di Lazada"
-- "hapus ini"
+- "Edit jadi 200rb"
+- "Edit kategori Minuman"
+- "Keterangan: beli kopi di Lazada"
+- "Edit jam 09:20"
+- "Hapus ini"
 
 *🗑️ Batch hapus dari laporan terakhir:*
-- "hapus no 1,3,6" atau "hapus 2-4"
+- "Hapus no 1,3,6" atau "hapus 2-4"
 
-*✏️ Batch edit nominal dari laporan terakhir:*
-- "edit no 2 jadi 200rb"
-- "edit no 2 dan 3, masing masing nominal nya 20rb dan 40rb"
-- "edit 2=20rb, 3=40rb"
+*✏️ Batch edit nominal/jam dari laporan terakhir:*
+- "Edit no 2 jadi 200rb"
+- "Edit jam nya no 3 dan 2 masing masing jam 01:30am dan 09:20am"
+- "Edit 2=20rb, 3=40rb"
 
 *💡 Contoh Kategori:*
 📈 *Pemasukan:* gaji, bonus, freelance, investasi
